@@ -1,6 +1,7 @@
 """--model FILE.basalt: the config derived from the file, the tokenizer read in memory, the peer card, vision."""
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -291,6 +292,20 @@ class Cli(Tmp):
             e = self.run_main(*base, "--vision", "8")   # only a card that is not there fails at startup
         self.assertEqual(getattr(e, "code", None), 2)
         self.assertIn("vision: GPU 8 is not found by nvidia-smi", err.getvalue())
+
+
+class CacheRootTest(unittest.TestCase):
+    """cache_root(): ~/.cache/basalt, or BASALT_CACHE_ROOT when set."""
+
+    def test_the_default_is_the_home_cache(self):
+        env = {k: v for k, v in os.environ.items() if k != "BASALT_CACHE_ROOT"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(modelfile.cache_root(), Path.home() / ".cache" / "basalt")
+
+    def test_basalt_cache_root_overrides_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"BASALT_CACHE_ROOT": d}):
+                self.assertEqual(modelfile.cache_root(), Path(d))
 
 
 if __name__ == "__main__":
