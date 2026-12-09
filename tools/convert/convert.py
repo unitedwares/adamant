@@ -764,6 +764,7 @@ def convert(a) -> None:
         die("--mtp-dense needs --mtp-source")
 
     err = None
+    proj_type = {"q8_0": "Q8_0", "q6_k": "Q6_K"}.get(getattr(a, "dense_proj", None) or "", None)
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
@@ -792,12 +793,15 @@ def convert(a) -> None:
                 # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
                 # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
                 tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n), quantize_proj=proj_type)
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             if arch.mtp_from_gguf:
-                mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
+                # a projection quantized in the mtp layers would need its own gguf write; no arch combines
+                # mtp_from_gguf with a non-empty proj_table, so mtp_gguf's quantized list stays empty
+                mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp, quantize_proj=proj_type),
+                            S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = S.Dense(model, a.compat_bf16, arch, quantize_proj=proj_type)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
@@ -838,9 +842,12 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            proj = dense.proj_entries()
+            parts = [(src, off, size) for _, src, off, size, _ in tensors]
+            parts += [Stream(info["bytes"], dense.proj_chunks(name)) for name, info in proj.items()]
+            offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+            tensor_offsets = dict(zip([x[0] for x in tensors] + list(proj), offs))
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
@@ -939,8 +946,9 @@ def convert(a) -> None:
                 "gguf_kv": kv,
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records,
+                               for n, _, _, nb, t in tensors}, **own_entries,
+                            **{n: {**info, "offset": tensor_offsets[n]} for n, info in proj.items()}},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + dense.proj_records(),
                                 **({"nextn_dropped": mtp_ids} if mtp_ids and not arch.mtp_from_gguf else {})},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
@@ -1547,6 +1555,10 @@ def main():
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
+    ap.add_argument("--dense-proj", choices=("q8_0", "q6_k"),
+                    help="a GGUF that stores the layers' dense projections (attention, GDN, the shared expert) as "
+                         "floats: quantize them into `gguf` as Q8_0 or Q6_K, the only forms the decode path reads. "
+                         "Without it such a source stops the conversion instead of writing a pack that cannot load")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"

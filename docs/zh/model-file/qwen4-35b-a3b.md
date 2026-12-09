@@ -80,7 +80,23 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
 
 路由专家保持 GGUF 存储的 IQ3_S 形式，n-gram 表保持发布时的 BF16，它是文件的大部分，像 NVFP4 pack 的表一样从 SSD
 读取（`--ple-io ram` 把它锁进 RAM）。投影与头保持 GSQ-RCO 配方给每个 tensor 的量化（头是 Q6_K），范数是 BF16 或
-F32；超连接是 int8（`hc8`）。GGUF 把这些投影存为 Q8_0，因此构建传 `--compat-bf16`：它先以 round-to-nearest-even
-把它们提升到 BF16，并在 `meta.conversions` 中记录每次提升。没有 `mtp/` section：GGUF 路线丢掉 llama.cpp 的 next-n 块，所以 drafter 是 DFlash 2，
+F32；超连接是 int8（`hc8`）。GGUF 把超连接矩阵与两个 GDN 缩放 tensor 存为 Q8_0，而引擎在池里要的是 BF16，因此构建传
+`--compat-bf16`：它把这 162 个 tensor 以 round-to-nearest-even 提升到 BF16，并在 `meta.conversions` 中记录每次提升。
+投影保持 Q8_0，从 `gguf` 段提供。没有 `mtp/` section：GGUF 路线丢掉 llama.cpp 的 next-n 块，所以 drafter 是 DFlash 2，
 单卡上的默认。`--draft-vocab data/draft-vocab/qwen4-mtp.txt` 给它一个 draft 词表，它的 head 就对这个列表里的行打分，
 而不是整个 248,320 行的 head。转换器用 GGUF 自己的名字给 pack 取名（`Qwen4 35B A3B GSQ-RCO`）；传 `--name` 记录别的名字。
+
+## 把投影存成浮点的源
+
+decode 与 prompt 路径只把各层的注意力、GDN 和共享专家投影读作量化块，它们没有浮点形态。多数量化档就是这么存的
+（Q8_0、Q6_K），pack 从 `gguf` 段提供它们；Unsloth 的 abliterated UD 档则把它们留成 BF16。`convert.py` 会拒绝这样的
+源（否则这个 pack 一层权重都加载不出来），`--dense-proj q8_0`（或 `q6_k`）把这些矩阵一次性量化进 `gguf`，并记在
+`meta.conversions` 里：
+
+```sh
+python3 tools/convert/convert.py --gguf MODEL-00001-of-000N.gguf --mmproj MMPROJ.gguf \
+    --compat-bf16 --dense-proj q8_0 --out MODEL.basalt
+```
+
+Q8_0 正是其他 pack 自己的投影所用的形态，字节数约为原来的一半——文件里和显存里都是。这些矩阵和其他 pack 一样从 `gguf`
+段提供，每个在 index 里有一行、只带形状不带字节；`--verify` 会从源重新量化并比对，所以这项检查也覆盖它们。

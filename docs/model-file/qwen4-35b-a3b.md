@@ -94,9 +94,27 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 \
 The routed experts stay in the IQ3_S form the GGUF stores, and the n-gram table stays BF16 as released, most of the
 file, read from the SSD like the NVFP4 pack's table (`--ple-io ram` locks it in RAM). The projections and the head keep
 the quantizations the GSQ-RCO recipe gives each tensor (the head is Q6_K), the norms are BF16 or F32; the
-hyper-connections are int8 (`hc8`). The GGUF stores those projections as Q8_0, so the build passes
-`--compat-bf16`: it lifts them to BF16 first, round-to-nearest-even, and records each lift in `meta.conversions`.
+hyper-connections are int8 (`hc8`). The GGUF stores the hyper-connection matrices and the two GDN scale tensors as
+Q8_0 while the engine wants BF16 in the pool, so the build passes `--compat-bf16`: it lifts those 162 tensors to BF16,
+round-to-nearest-even, and records each lift in `meta.conversions`. The projections stay Q8_0 and are served from `gguf`.
 There is no `mtp/` section: the GGUF route leaves llama.cpp's next-n block out, so
 DFlash 2 is the drafter, the default on one card. `--draft-vocab data/draft-vocab/qwen4-mtp.txt` gives it a draft
 vocabulary, so its head scores that list's rows instead of the whole 248,320-row head. The converter names the pack
 from the GGUF's own name (`Qwen4 35B A3B GSQ-RCO`); `--name` records another.
+
+## A source that stores the projections as floats
+
+The decode and prompt paths read the layers' attention, GDN and shared-expert projections only as quantized blocks;
+there is no float form of them. Most quants store them that way (Q8_0, Q6_K) and the pack serves them from `gguf`, but
+Unsloth's abliterated UD quants keep them BF16. `convert.py` refuses such a source — the pack would load no weights for
+the layers — and `--dense-proj q8_0` (or `q6_k`) quantizes each of those matrices once into `gguf`, recording it in
+`meta.conversions`:
+
+```sh
+python3 tools/convert/convert.py --gguf MODEL-00001-of-000N.gguf --mmproj MMPROJ.gguf \
+    --compat-bf16 --dense-proj q8_0 --out MODEL.basalt
+```
+
+Q8_0 is the form the other packs' own projections have, and it costs about half the bytes — in the file and in VRAM.
+The matrices are served from `gguf` like every other pack's, each with an index row that carries its shape and no bytes;
+`--verify` re-quantizes them from the source and compares, so the check covers them too.

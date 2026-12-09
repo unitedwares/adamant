@@ -153,7 +153,7 @@ class NextnDropTest(unittest.TestCase):
         g.add("tokenizer.ggml.tokens", self.TOKENS)
         g.add("tokenizer.chat_template", "{{ x }}")
         router = rng.integers(-8, 9, size=(8, 4)).astype(np.float32)
-        attn = rng.standard_normal((3, 8)).astype(np.float32)
+        attn = rng.standard_normal((256, 8)).astype(np.float32)   # a projection: whole blocks for both --dense-proj forms
         embd = rng.standard_normal((5, 8)).astype(np.float32)
         ple = rng.standard_normal((2, 6)).astype(np.float32)
         hc_down = rng.integers(-8, 9, size=(64, 2)).astype(np.float32) / 4   # GGUF order: ne0 (columns) first
@@ -187,9 +187,7 @@ class NextnDropTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_the_next_n_block_leaves_the_pack(self):
-        args = type("A", (), dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
-                                  mtp_dense=None, draft_vocab=None, name="Tiny", compat_bf16=False, no_vision=True,
-                                  force=False, sections_from=None))()
+        args = self.args()
         with contextlib.redirect_stdout(io.StringIO()) as out:
             convert.convert(args)
         self.assertIn("next-n block", out.getvalue())
@@ -202,6 +200,65 @@ class NextnDropTest(unittest.TestCase):
         self.assertFalse([n for n in index | set(meta["tensors"]) if n.startswith("blk.2.")])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
+
+    def args(self, **kw):
+        base = dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
+                    mtp_dense=None, draft_vocab=None, name="Tiny", compat_bf16=False, no_vision=True,
+                    force=False, sections_from=None, dense_proj="q8_0")
+        base.update(kw)
+        return type("A", (), base)()
+
+    def test_a_float_projection_is_refused_without_the_flag(self):
+        """The layers' projections have no float form in the decode path: the pack would not load, so the build stops."""
+        args = self.args(dense_proj=None)
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()):
+            convert.convert(args)
+        self.assertIn("--dense-proj", str(e.exception))
+
+    def test_the_flag_quantizes_them_into_gguf(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            convert.convert(self.args())
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        rows = {r[0]: r for r in (l.split() for l in m.read("dense.index").decode().splitlines())
+                if r and not r[0].startswith("#")}
+        q, src = meta["tensors"]["blk.0.attn_q.weight"], meta["conversions"]["tensors"]
+        self.assertEqual((q["type"], q["shape"], q["bytes"]), ("Q8_0", [256, 8], 8 * 34 * 8))
+        # the row is in the index with the shape and no bytes: the loader keeps the entry, NativeDense fills it
+        row = rows["blk.0.attn_q.weight"]
+        self.assertEqual((row[2], row[4], row[6], row[7], row[8], row[9]), ("0", "0", "0", "256", "8", "8"))
+        rec = next(r for r in src if r["name"] == "blk.0.attn_q.weight")
+        self.assertEqual((rec["src_type"], rec["dst_type"], rec["exact"]), ("F32", "Q8_0", False))
+        self.assertLess(rec["max_abs_err"], 0.02)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
+
+    def test_the_q6_k_choice_quantizes_them(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            convert.convert(self.args(dense_proj="q6_k"))
+        m = ModelFile(str(self.t / "out.basalt"))
+        meta = json.loads(m.read("meta"))
+        rows = {r[0]: r for r in (l.split() for l in m.read("dense.index").decode().splitlines())
+                if r and not r[0].startswith("#")}
+        q = meta["tensors"]["blk.0.attn_q.weight"]
+        self.assertEqual((q["type"], q["shape"], q["bytes"]), ("Q6_K", [256, 8], 1 * 210 * 8))
+        row = rows["blk.0.attn_q.weight"]
+        self.assertEqual((row[2], row[6], row[7], row[8], row[9], row[11]), ("0", "0", "256", "8", "6", "256"))
+        rec = next(r for r in meta["conversions"]["tensors"] if r["name"] == "blk.0.attn_q.weight")
+        self.assertEqual((rec["src_type"], rec["dst_type"], rec["exact"]), ("F32", "Q6_K", False))
+        self.assertLess(rec["max_abs_err"], 0.12)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), 4))
+
+
+class DenseProjShapeTest(unittest.TestCase):
+    """Dense refuses a float projection whose rows are not whole blocks of the chosen form."""
+
+    def test_rows_that_are_not_whole_blocks_are_refused(self):
+        model = FakeModel([TensorInfo("blk.0.attn_q.weight", [3, 8], 0, "F32", 0)])
+        with self.assertRaises(S.ConvertError) as c:
+            S.Dense(model, arch=A.for_architecture("qwen4exp"), quantize_proj="q8_0")
+        self.assertIn("cannot hold", str(c.exception))
 
 
 if __name__ == "__main__":

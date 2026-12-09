@@ -11,10 +11,16 @@
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--dense-proj q8_0|q6_k] [--name NAME]
 ```
 
-`--help` 说明每个输入。`--compat-bf16` 用于转换以其他类型存储 BF16 投影的 GGUF。这样构建、又没有官方调校 drafter 的 pack 会比官方文件慢。
+`--help` 说明每个输入。
+
+`--compat-bf16` 用于转换以其他类型存储 BF16 投影的 GGUF。这样构建、又没有官方调校 drafter 的 pack 会比官方文件慢。
+
+`--dense-proj` 用于把各层的注意力、GDN 与共享专家投影存成浮点的 GGUF——Unsloth 的 UD 档就是这样。引擎只把这些矩阵读作
+量化块，所以转换器会拒绝这样的源，而不是写出一个各层没有权重的 pack；这个开关指定把它们一次性量化成哪种形态写进 `gguf`
+——那些本就以量化形态发布的 pack 也放在那里。Q8_0 让它们的字节数减半（相对 BF16）。
 
 从分片下载中截出的单个文件会保留那次下载的 `split.count` 与 `split.tensors.count`，它们描述的是来源模型而非这个文件。当它声明的每个 tensor 都落在文件之内时，它按完整模型打开；否则以被截断为由拒绝；分片模型的各个分片仍会按这些键校验。
 

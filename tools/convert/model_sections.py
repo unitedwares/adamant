@@ -66,6 +66,12 @@ ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
+# block geometry of the types --dense-proj writes (ggml block_q8_0 / block_q6_K)
+PROJ_BLOCK = {"Q8_0": (32, 34), "Q6_K": (256, 210)}
+# the (code_bits, group) an index row carries for a projection served from `gguf`: the loader keeps the row's shape
+# only when they are non-zero, and NativeDense then reads the blocks with the GGUF tensor's own type
+PROJ_CODE = {"Q8_0": (8, 32), "Q6_K": (6, 256)}
+PROJ_VALUES_PER_JOB = 1 << 22
 QWEN = for_architecture("qwen4exp")
 
 
@@ -251,20 +257,37 @@ class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None):
-        """`only`: a predicate on tensor names; the tensors it rejects are not in this pool."""
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None, quantize_proj: str | None = None):
+        """`only`: a predicate on tensor names; the tensors it rejects are not in this pool.
+        `quantize_proj`: "Q8_0" or "Q6_K" -- a projection the engine reads only quantized that the source holds as a
+        float is written in that form into `gguf` instead of the pool; None refuses such a source."""
         self.model = model
         self.arch = arch
         self.compat_bf16 = compat_bf16
+        self.quantize_proj = quantize_proj
         self.todo = []
         self.rows: list[list[str]] = []
         self.records: list[dict] = []
+        self.quantized: list[tuple[str, object, object]] = []
+        self.proj_stats: dict[str, dict] = {}
         self.pool_bytes = 0
         problems = []
         for name, (g, t, p) in model.where.items():
             if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
                 continue
             form = arch.form_of(name)
+            # a projection must reach the engine quantized: the decode path has no float form for it
+            if t.type_name in FLOAT and arch.projection(name):
+                block = PROJ_BLOCK.get(quantize_proj or "", (0, 0))[0]
+                if quantize_proj is None:
+                    problems.append(f"{name} is {t.type_name}, but the engine reads the dense projections only as "
+                                    f"quantized blocks; use --dense-proj q8_0 or q6_k")
+                elif block == 0 or len(t.shape) != 2 or int(t.shape[0]) % block:
+                    problems.append(f"{name} is [{', '.join(str(int(d)) for d in t.shape)}] of {t.type_name}, which "
+                                    f"{quantize_proj} blocks of {block} values cannot hold")
+                else:
+                    self.quantized.append((name, t, p))
+                continue
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
             native = t.type_name not in FLOAT and arch.native(name, t.type_name)
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
@@ -301,6 +324,12 @@ class Dense:
             if pad:
                 yield b"\0" * pad
             at += len(data) + pad
+        # a projection written into `gguf`: its index row carries the shape and no bytes, so the loader keeps a table
+        # entry for it and NativeDense fills in the blocks (the loader skips these rows, as it skips the native ones)
+        bits, group = PROJ_CODE[self.quantize_proj] if self.quantized else (0, 0)
+        for name, t, _ in self.quantized:
+            self.rows.append([name, "0", "0", "0", "0", "0", "0", str(int(t.shape[0])), str(int(t.shape[1])),
+                              str(bits), "0", str(group)] + ["0"] * 7)
 
     def index_text(self) -> bytes:
         at = 0
@@ -311,6 +340,55 @@ class Dense:
         out = ["# dense index v3\n", "# align %d pool %d tensors %d\n" % (ALIGN, at, len(self.rows))]
         out += [" ".join(r) + "\n" for r in self.rows]
         return "".join(out).encode("utf-8")
+
+    # ---- the projections the engine reads quantized (--dense-proj): they go into `gguf`, never the pool
+    def proj_entries(self) -> dict[str, dict]:
+        """`meta.tensors` entries of those projections; the caller fills each `offset`."""
+        if not self.quantized:
+            return {}
+        block, block_bytes = PROJ_BLOCK[self.quantize_proj]
+        out = {}
+        for name, t, _ in self.quantized:
+            ne0, ne1 = int(t.shape[0]), int(t.shape[1])
+            out[name] = {"type": self.quantize_proj,
+                         "type_id": int(ggufq.GGMLQuantizationType[self.quantize_proj].value),
+                         "shape": [ne0, ne1], "bytes": ne0 // block * block_bytes * ne1}
+        return out
+
+    def proj_chunks(self, name: str | None = None):
+        """The projections in `quantize_proj`, a row block at a time (a block never spans rows); `name` restricts it to
+        one. Fills `proj_stats` with each tensor's source digest and largest absolute rounding error."""
+        quantize = q8_0 if self.quantize_proj == "Q8_0" else q6_k
+        for tname, t, _ in self.quantized:
+            if name is not None and tname != name:
+                continue
+            ne0, ne1 = int(t.shape[0]), int(t.shape[1])
+            raw = self.model.bytes(tname)
+            row_bytes = t.expected_bytes() // ne1
+            step = max(1, PROJ_VALUES_PER_JOB // ne0)
+            worst = 0.0
+            for r in range(0, ne1, step):
+                rows = min(step, ne1 - r)
+                values = _dequantize(raw[r * row_bytes:(r + rows) * row_bytes], t.type_name).astype(np.float32)
+                if not np.isfinite(values).all():
+                    raise ConvertError(f"{tname}: a non-finite value cannot be quantized to {self.quantize_proj}")
+                data = quantize(values)
+                worst = max(worst, float(np.abs(_proj_values(data, self.quantize_proj) - values).max()))
+                yield data
+            self.proj_stats[tname] = {"source_sha256": _sha256_array(raw), "max_abs_err": worst}
+
+    def proj_records(self) -> list[dict]:
+        """`meta.conversions` entries; the statistics come from the pass that wrote the bytes (absent on a dry run)."""
+        out = []
+        for name, t, p in self.quantized:
+            stats = self.proj_stats.get(name, {})
+            rec = {"name": name, "shard": p.name, "src_type": t.type_name, "dst_type": self.quantize_proj,
+                   "method": "%s->%s, ggml block quantized once (no dequantize/re-round)" % (t.type_name.lower(),
+                                                                                            self.quantize_proj.lower()),
+                   "exact": False}
+            rec.update(stats)
+            out.append(rec)
+        return out
 
 
 # ------------------------------------------------------------------ experts
@@ -894,6 +972,14 @@ def q6k_target(name: str, info: dict):
 def q8_0_values(raw: np.ndarray) -> np.ndarray:
     b = raw.reshape(-1, 34)
     return b[:, :2].copy().view(np.float16).astype(np.float32) * b[:, 2:].view(np.int8).astype(np.float32)
+
+
+def _proj_values(raw: bytes, type_name: str) -> np.ndarray:
+    """The values a block-quantized projection holds, to measure its rounding error against the source."""
+    data = np.frombuffer(raw, dtype=np.uint8)
+    if type_name == "Q8_0":
+        return q8_0_values(data).reshape(-1)
+    return ggufq.dequantize(data, ggufq.GGMLQuantizationType[type_name]).astype(np.float32).reshape(-1)
 
 
 def _q6k_job(args):

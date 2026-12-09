@@ -59,7 +59,7 @@ class ConvertTest(unittest.TestCase):
         g.add_f32("per_layer_token_embd.weight", self.ple)
         for l in range(N_LAYERS):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", self.router)
-            g.add_f32(f"blk.{l}.attn_q.weight", self.attn)
+            g.add_f32(f"blk.{l}.mixer.weight", self.attn)     # a float tensor the arch claims no form for: stored as it is
             for role, shape in (("gate", (3, 2, N_EXPERT)), ("up", (3, 2, N_EXPERT)), ("down", (2, 3, N_EXPERT))):
                 a = rng.standard_normal(shape).astype(np.float32)
                 self.experts[(l, role)] = a
@@ -149,7 +149,7 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(r[2], "4")
         off, n = int(r[3]), int(r[4])
         self.assertEqual(pool[off:off + n], (self.router.view(np.uint32) >> 16).astype("<u2").tobytes())
-        r = by["blk.0.attn_q.weight"]
+        r = by["blk.0.mixer.weight"]
         self.assertEqual(r[2], "2")
         self.assertEqual(pool[int(r[3]):int(r[3]) + int(r[4])], self.attn.astype("<f4").tobytes())
         # F32 PLE conv: kind 3 (narrowed by the loader), 2 bytes an element in the arena
@@ -897,6 +897,8 @@ class Q6KRequantTest(unittest.TestCase):
             # Custom arch: ssm_a wants F16 (stored as kind "3", F32->F16 narrowing), attn_norm wants F32 (kind "2")
             class Kind3Arch:
                 not_in_dense = frozenset()
+                proj_table = frozenset()
+                projection = staticmethod(lambda name: False)
                 @staticmethod
                 def form_of(name):
                     return "F16" if name == "blk.0.ssm_a" else "F32"

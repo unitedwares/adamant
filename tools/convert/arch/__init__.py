@@ -22,6 +22,9 @@ class Arch:
     form_table: dict[str, str] = {}
     # tensors kept out of the dense pool (they are served from `gguf` or from a section of their own)
     not_in_dense: frozenset = frozenset()
+    # projections the engine reads only as quantized blocks (or as the pack's dense_i8): a source that stores one of
+    # these as a float is quantized on conversion (--dense-proj), never put in the pool
+    proj_table: frozenset = frozenset()
     # tensor name -> section that holds it alone (2 MiB aligned); such tensors are left out of `gguf`
     own_sections: dict[str, str] = {}
 
@@ -43,6 +46,10 @@ class Arch:
 
     def form_of(self, name: str):
         return self.form_table.get(re.sub(r"^blk\.\d+\.", "", name))
+
+    def projection(self, name: str) -> bool:
+        """A projection the decode path reads only quantized: as a GGUF block (native) or from dense_i8."""
+        return re.sub(r"^blk\.\d+\.", "", name) in self.proj_table
 
     def native(self, name: str, type_name: str) -> bool:
         """A quantized tensor the engine reads from the source bytes as they are."""

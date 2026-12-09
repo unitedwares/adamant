@@ -34,6 +34,16 @@ FORM = {
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
+# the dense projections the decode path reads only quantized (native GGUF blocks or dense_i8):
+# src/models/qwen4exp/decode/native_dense.cpp lists the same names. A source that stores one as a float leaves it
+# unusable, so --dense-proj quantizes it into `gguf`; without that flag the conversion stops instead of writing a
+# pack that cannot load.
+PROJ = frozenset({
+    "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight",
+    "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+    "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+})
 
 
 class Qwen4Exp(Arch):
@@ -41,6 +51,7 @@ class Qwen4Exp(Arch):
     form_table = FORM
     # the PLE table comes from the `gguf` section, never the dense pool
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
+    proj_table = PROJ
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
     # the engine's MTP drafter reads the checkpoint's own mtp.* module; llama.cpp's next-n block is a different module
     mtp_from_gguf = False

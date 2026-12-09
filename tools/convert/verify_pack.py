@@ -104,6 +104,19 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         m = re.match(r"blk\.(\d+)\.", name)
         return int(m.group(1)) if m else None
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
+
+    proj_cache: dict[str, tuple] = {}
+
+    def proj_expected(name, t):
+        """(type, bytes, sha256) of a projection the conversion quantized into `gguf` (--dense-proj)."""
+        if name not in proj_cache:
+            dst = converted[name]["dst_type"]
+            ne0, ne1 = int(t.shape[0]), int(t.shape[1])
+            block, block_bytes = S.PROJ_BLOCK[dst]
+            values = S._dequantize(src.bytes(name), t.type_name).astype(np.float32)
+            data = (S.q8_0 if dst == "Q8_0" else S.q6_k)(values)
+            proj_cache[name] = (dst, ne0 // block * block_bytes * ne1, hashlib.sha256(data).hexdigest())
+        return proj_cache[name]
     file_map = np.memmap(pack, dtype=np.uint8, mode="r")
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
@@ -206,6 +219,16 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 bad(f"{name}: the dense index has kind {k} of {ln} bytes, the source {t.type_name} of {nb}")
         elif loc[0] in ("experts", "mtp/experts"):
             pass
+        elif loc[0] == "gguf" and name in converted and converted[name].get("dst_type") in S.PROJ_BLOCK:
+            # a projection the conversion quantized (--dense-proj): its form is the recorded one, not the source's
+            e = loc[3]
+            dst = converted[name]["dst_type"]
+            exp = proj_expected(name, t)
+            if e["type"] != dst or e["bytes"] != exp[1] or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+                bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the conversion wrote "
+                    f"{dst} {list(t.shape)} {exp[1]} bytes")
+            if loc[1] % TENSOR_ALIGN:
+                bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
         else:
             e = loc[3]
             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
@@ -245,6 +268,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 src_sha = converted[name].get("source_sha256")
                 if loc[3] != exp_k or loc[2] != exp_len or exp_sha != pack_bytes_hash(name, loc) \
                         or (src_sha is not None and src_sha != a):
+                    return name, False
+            elif loc[0] == "gguf" and name in converted and converted[name].get("dst_type") in S.PROJ_BLOCK:
+                if pack_bytes_hash(name, loc) != proj_expected(name, t)[2]:
                     return name, False
             elif a != pack_bytes_hash(name, loc):
                 return name, False

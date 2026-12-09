@@ -17,11 +17,18 @@ the command line) and no expert profile (the engine's own).
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--dense-proj q8_0|q6_k] [--name NAME]
 ```
 
-`--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
+`--help` describes every input.
+
+`--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
 without the official tuned drafter is slower than the official file.
+
+`--dense-proj` is for a GGUF that stores the layers' attention, GDN and shared-expert projections as floats — Unsloth's
+UD quants do. The engine reads those matrices only as quantized blocks, so the converter refuses such a source rather
+than write a pack with no weights for the layers; the flag names the form to quantize them to, once, into `gguf`, where
+the packs that ship them quantized keep theirs. Q8_0 halves their bytes against BF16.
 
 A single file cut out of a split download keeps that download's `split.count` and `split.tensors.count`, which describe
 the model it came from rather than the file. It opens as a whole model when every tensor it declares lies inside it,
